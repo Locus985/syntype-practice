@@ -1,0 +1,6 @@
+node_modules/
+dist/
+e2e/shots/
+e2e/e2e-import.csv
+*.log
+.DS_Store

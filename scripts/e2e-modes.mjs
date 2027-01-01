@@ -1,0 +1,126 @@
+/** 补充冒烟：跟写 / 听写 / 不立即显示答案 / 自动跳转 / 错词重练 */
+import { chromium } from 'playwright-core'
+const BASE = process.env.E2E_BASE || 'http://127.0.0.1:5173'
+const browser = await chromium.launch({ executablePath: 'C:/Program Files/Google/Chrome/Application/chrome.exe', headless: true, args: ['--no-sandbox'] })
+const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 }, locale: 'zh-CN' })
+const page = await ctx.newPage()
+const errs = []
+page.on('pageerror', (e) => errs.push(e.message))
+page.on('console', (m) => { if (m.type() === 'error') errs.push('[console] ' + m.text()) })
+const wait = (ms) => page.waitForTimeout(ms)
+const fail = (msg) => { throw new Error(msg) }
+
+// ---- 跟写 ----
+await page.goto(BASE + '/#/practice?mode=follow&plan=free&chapter=0', { waitUntil: 'networkidle' })
+await page.waitForSelector('.q-card .answer-input')
+const followChips = await page.locator('.follow-area .chip').count()
+console.log('跟写模式：替换词 chip 数量 =', followChips)
+if (followChips < 4) fail('跟写模式没有显示替换词')
+
+// ---- 听写 ----
+await page.goto(BASE + '/#/practice?mode=dictation&plan=free&chapter=0', { waitUntil: 'networkidle' })
+await page.waitForSelector('.q-card')
+await wait(300)
+const speakBtn = await page.locator('.speak-big').count()
+const wordHidden = await page.locator('.q-word').count()
+console.log('听写模式：喇叭按钮 =', speakBtn, '，作答时考点词文本出现次数 =', wordHidden)
+if (!speakBtn) fail('听写模式缺少发音按钮')
+// 听写模式下应隐藏单词文本（无语音环境下会显示降级提示，这时允许出现 q-word）
+if (wordHidden === 0) {
+  await page.locator('.answer-input').fill('ease')
+  await page.keyboard.press('Enter')
+  await page.waitForSelector('.feedback-zone')
+  await wait(350)
+  const fb = await page.locator('.feedback-zone').innerText()
+  if (!fb.includes('命中')) fail('听写模式答对未命中')
+  if (!fb.includes('relieve')) fail('听写反馈没有揭晓考点词')
+}
+console.log('听写模式：反馈正常')
+
+// ---- 关闭“答错后立即显示答案” ----
+await page.goto(BASE + '/#/settings', { waitUntil: 'networkidle' })
+await page.waitForSelector('.settings-page')
+const row = page.locator('.set-row', { hasText: '答错后立即显示答案' })
+await row.locator('.switch .slider').click()
+await wait(200)
+await page.goto(BASE + '/#/practice?mode=selftest&plan=free&chapter=0', { waitUntil: 'networkidle' })
+await page.waitForSelector('.q-card .answer-input')
+await page.locator('.answer-input').fill('nope')
+await page.keyboard.press('Enter')
+await page.waitForSelector('.feedback-zone')
+await wait(350)
+const fb1 = await page.locator('.feedback-zone').innerText()
+console.log('不立即显示答案：第一屏反馈 =', fb1.replace(/\n+/g, ' | ').slice(0, 90))
+if (!fb1.includes('未命中当前词库答案')) fail('关闭立即显示答案后，答错仍没有未命中提示')
+if (fb1.includes('全部高频替换词（')) fail('关闭“答错后立即显示答案”后仍然直接显示了全部替换词')
+await page.keyboard.press('Enter')
+await wait(350)
+const fb2 = await page.locator('.feedback-zone').innerText()
+if (!fb2.includes('全部高频替换词（')) fail('按 Enter 后没有揭示全部替换词')
+await page.keyboard.press('Enter')
+await wait(500)
+const q2 = await page.locator('.answer-zone').count()
+if (!q2) fail('揭示答案后再按 Enter 没有进入下一题')
+
+// ---- 错词重练：同一个词出错后会再次出现（本章末尾） ----
+// 本章 1 个词的最简办法：用 ids 只练一个词，答错后它应重新排队再次出现
+await page.goto(BASE + '/#/settings', { waitUntil: 'networkidle' })
+await page.waitForSelector('.settings-page')
+const row2 = page.locator('.set-row', { hasText: '答错后立即显示答案' })
+await row2.locator('.switch .slider').click() // 恢复开启
+await wait(200)
+// 先到词库拿 demo-01 的 id 不可得，用错词本页拿到词 id：直接从上一段练习后错词本里练 1 个词
+await page.goto(BASE + '/#/notebook?tab=wrong', { waitUntil: 'networkidle' })
+await page.waitForSelector('.notebook-page')
+await wait(300)
+const single = page.locator('.nb-item .btn', { hasText: '练这个词' }).first()
+if (!(await single.count())) fail('错词本里没有词可测重练')
+await single.click()
+await page.waitForSelector('.q-card .answer-input')
+const w1 = (await page.locator('.q-word').innerText()).trim()
+const ansMap = { relieve: 'ease', important: 'crucial', cause: 'lead to', increase: 'rise', decrease: 'decline', difficult: 'challenging', show: 'demonstrate', 'because of': 'due to', solve: 'address', improve: 'enhance', 'depend on': 'rely on', advantage: 'benefit', finally: 'eventually', 'be responsible for': 'account for', many: 'numerous', rare: 'scarce' }
+await page.locator('.answer-input').fill('wrongxxx')
+await page.keyboard.press('Enter')
+await page.waitForSelector('.feedback-zone')
+await wait(300)
+await page.keyboard.press('Enter')
+await wait(400)
+// 队列里只剩这个词，因此它会再次出现并标记“重练”
+const isRetryTag = await page.locator('.q-tags .tag', { hasText: '重练' }).count()
+const w2 = (await page.locator('.q-word').innerText()).trim()
+console.log('错词重练：第一次 =', w1, '，重新出现 =', w2, '，带“重练”标记 =', isRetryTag > 0)
+if (w2 !== w1) fail('答错的词没有重新排队出现')
+if (!isRetryTag) fail('重练题没有“重练”标记')
+await page.locator('.answer-input').fill(ansMap[w1] || 'ease')
+await page.keyboard.press('Enter')
+await page.waitForSelector('.feedback-zone', { timeout: 5000 })
+await wait(250)
+const retryFb = await page.locator('.feedback-zone').innerText()
+if (!retryFb.includes('命中')) fail('重练答对后没有命中：' + retryFb.slice(0, 80))
+await page.keyboard.press('Enter')
+await page.waitForSelector('.result-card', { timeout: 5000 })
+const rt = await page.locator('.result-card').innerText()
+console.log('单词重练后结果页：', rt.replace(/\n+/g, ' | ').slice(0, 110))
+if (!rt.includes('首次答错') || !rt.includes('首次答对')) fail('结果页缺少首次答对/答错统计')
+
+// ---- 自动跳转 ----
+await page.goto(BASE + '/#/settings', { waitUntil: 'networkidle' })
+await page.waitForSelector('.settings-page')
+const autoRow = page.locator('.set-row', { hasText: '答对后自动进入下一题' })
+await autoRow.locator('.switch .slider').click()
+await wait(200)
+await page.goto(BASE + '/#/practice?mode=selftest&plan=free&chapter=0', { waitUntil: 'networkidle' })
+await page.waitForSelector('.q-card .answer-input')
+const qa = (await page.locator('.q-word').innerText()).trim()
+await page.locator('.answer-input').fill(ansMap[qa] || 'ease')
+await page.keyboard.press('Enter')
+await page.waitForSelector('.feedback-zone')
+await wait(2200)
+const stillFb = await page.locator('.feedback-zone').count()
+const qb = (await page.locator('.q-word').innerText()).trim()
+console.log('自动跳转：', qa, '→', qb, '，2.2 秒后仍在反馈区 =', stillFb > 0)
+if (stillFb > 0 || qb === qa) fail('开启自动跳转后答对没有自动进入下一题')
+
+console.log('补充冒烟完成，页面错误数:', errs.length, errs.slice(0, 3))
+await browser.close()
+process.exit(errs.length ? 2 : 0)
