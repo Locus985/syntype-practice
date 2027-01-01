@@ -24,7 +24,8 @@ import { playCorrectSound, playKeySound } from '@/utils/sound'
 const router = useRouter()
 
 const chapterOptions = [5, 10, 20, 30, 50, 100]
-const roundGroupOptions = [3, 5, 8, 10]
+const roundGroupOptions = [3, 5, 8, 10, 15, 20, 30, 50]
+const reviewRoundsOptions = Array.from({ length: 11 }, (_, i) => i)
 
 // ---------------------------------------------------------------------------
 // 快捷键
@@ -246,6 +247,22 @@ onBeforeUnmount(() => {
           @change="updateSettings({ roundGroupSize: Number(($event.target as HTMLSelectElement).value) })"
         >
           <option v-for="n in roundGroupOptions" :key="n" :value="n">{{ n }} 个考点词</option>
+        </select>
+      </div>
+
+      <div class="set-row">
+        <div class="set-text">
+          <b>一轮学习复习倍数</b>
+          <span>
+            正篇（跟写、默写、听写）学完后，把同一批替换词整批再重复复习几遍：1 倍 = 复习 1 遍（共过 2 遍），2 倍 = 复习 2 遍（共过 3 遍）；0 倍表示不安排整批复习。首页开始按钮上方也可以直接改。
+          </span>
+        </div>
+        <select
+          class="select set-select"
+          :value="appState.settings.roundReviewRounds"
+          @change="updateSettings({ roundReviewRounds: Number(($event.target as HTMLSelectElement).value) })"
+        >
+          <option v-for="n in reviewRoundsOptions" :key="n" :value="n">{{ n === 0 ? '0 倍（不复习）' : n + ' 倍（复习 ' + n + ' 遍）' }}</option>
         </select>
       </div>
 

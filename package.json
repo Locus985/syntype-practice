@@ -16,7 +16,8 @@
     "e2e:round": "node scripts/e2e-round.mjs",
     "e2e:modes": "node scripts/e2e-modes.mjs",
     "e2e:mobile": "node scripts/e2e-mobile.mjs",
-    "e2e:all": "npm run build && node scripts/run-e2e.mjs"
+    "e2e:all": "npm run build && node scripts/run-e2e.mjs",
+    "e2e:params": "npm run build && node scripts/run-e2e.mjs e2e-params.mjs"
   },
   "dependencies": {
     "vue": "^3.5.13",

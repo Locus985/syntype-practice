@@ -6,6 +6,7 @@ import {
   REVIEW_STYLES,
   buildReviewQueue,
   buildStageItems,
+  buildStagePlan,
   buildStageQueue,
   expandRepItems,
   feedbackTypingCells,
@@ -16,6 +17,7 @@ import {
   requeueItem,
   reviewStyleFor,
   shouldSubmitOnSpace,
+  normalizeReviewRounds,
   roundTarget,
   summarizeRound,
   summarizeStage,
@@ -421,5 +423,48 @@ describe('shouldSubmitOnSpace：空格什么时候算提交', () => {
   it('默写「任意一个」：写非短语的替换词 alleviate 按空格直接提交', () => {
     expect(shouldSubmitOnSpace('alleviate', ['ease', 'alleviate', 'reduce', 'lead to'])).toBe(true)
     expect(shouldSubmitOnSpace('result', ['result in', 'lead to'])).toBe(false)
+  })
+})
+
+describe('复习倍数与多遍复习环节计划', () => {
+  it('normalizeReviewRounds 把非法值兜底、负数归零、超过 10 截到 10', () => {
+    expect(normalizeReviewRounds(undefined, 1)).toBe(1)
+    expect(normalizeReviewRounds('abc', 1)).toBe(1)
+    expect(normalizeReviewRounds('', 1)).toBe(0) // Number('') 为 0；空串由调用方先行拦截
+    expect(normalizeReviewRounds(-3, 1)).toBe(0)
+    expect(normalizeReviewRounds(99, 1)).toBe(10)
+    expect(normalizeReviewRounds('2', 1)).toBe(2)
+  })
+  it('复习 1 倍时保持原四板块与名称（向后兼容）', () => {
+    const plan = buildStagePlan(1)
+    expect(plan.map((p) => p.stage)).toEqual(['follow', 'recall', 'dictation', 'review'])
+    expect(plan.map((p) => p.label)).toEqual(['跟写', '默写', '听写', '复习'])
+  })
+  it('复习 2 倍时正篇 3 个环节后接 2 遍整批复习，各自 label 与 pass 独立', () => {
+    const plan = buildStagePlan(2)
+    expect(plan.length).toBe(5)
+    expect(plan.map((p) => p.label)).toEqual(['跟写', '默写', '听写', '复习第1遍', '复习第2遍'])
+    expect(plan.slice(3).map((p) => p.pass)).toEqual([1, 2])
+  })
+  it('复习 3 倍共 6 个环节；0 倍只有正篇 3 个环节', () => {
+    expect(buildStagePlan(3).length).toBe(6)
+    const zero = buildStagePlan(0)
+    expect(zero.map((p) => p.stage)).toEqual(['follow', 'recall', 'dictation'])
+  })
+  it('summarizeStage 带上 label 与 pass，方便结果页分行显示多遍复习', () => {
+    const items = [{ key: 'w#0', wordId: 'w', repIdx: 0 }]
+    const stat = summarizeStage({
+      stage: 'review',
+      items,
+      first: { 'w#0': true },
+      skipped: {},
+      attempts: { 'w#0': 1 },
+      durationMs: 5000,
+      label: '复习第2遍',
+      pass: 2,
+    })
+    expect(stat.label).toBe('复习第2遍')
+    expect(stat.pass).toBe(2)
+    expect(stat.firstCorrect).toBe(1)
   })
 })

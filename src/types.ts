@@ -106,6 +106,8 @@ export interface Settings {
   chapterSize: number
   /** 一轮学习每组考点词数（一组里每个考点词的替换词会连续练） */
   roundGroupSize: number
+  /** 一轮学习复习倍数：正篇学完后整批词再重复复习几遍（0~10，默认 1） */
+  roundReviewRounds: number
   /** 随机顺序 */
   shuffle: boolean
   /** 答对后自动进入下一题 */
@@ -126,6 +128,7 @@ export const DEFAULT_SETTINGS: Settings = {
   fontSize: 34,
   chapterSize: 20,
   roundGroupSize: 5,
+  roundReviewRounds: 1,
   shuffle: false,
   autoNext: false,
   showAnswerOnWrong: true,

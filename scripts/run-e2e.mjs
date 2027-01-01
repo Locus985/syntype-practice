@@ -13,7 +13,7 @@ import { resolve } from 'node:path'
 const ROOT = process.cwd()
 const PORT = Number(process.env.E2E_PORT || 5173)
 const BASE = process.env.E2E_BASE || `http://127.0.0.1:${PORT}`
-const ALL = ['e2e.mjs', 'e2e-round.mjs', 'e2e-modes.mjs', 'e2e-mobile.mjs']
+const ALL = ['e2e.mjs', 'e2e-round.mjs', 'e2e-params.mjs', 'e2e-modes.mjs', 'e2e-mobile.mjs']
 const wanted = process.argv.slice(2).map((s) => (s.endsWith('.mjs') ? s : `${s}.mjs`))
 const scripts = wanted.length ? wanted : ALL
 

@@ -2,10 +2,10 @@
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
-import { appState, summary, todayStat } from '@/stores/app'
+import { appState, summary, todayStat, updateSettings } from '@/stores/app'
 import { CATEGORIES, FREQUENCIES, MODE_META, type PracticeMode } from '@/types'
 import { dateKey, formatDuration, pickFreeChapter, pickSmartQueue, sortByLibraryOrder } from '@/utils/study'
-import { ROUND_STAGES, ROUND_STAGE_META } from '@/utils/round'
+import { ROUND_STAGES, ROUND_STAGE_META, normalizeReviewRounds } from '@/utils/round'
 import { SYNONYM_DICT_ID } from '@/data/synonymWords'
 
 const router = useRouter()
@@ -86,14 +86,35 @@ function startRound() {
   if (category.value) query.category = category.value
   if (frequency.value) query.freq = frequency.value
   if (plan.value === 'free') query.chapter = String(roundFreeInfo.value.index)
+  query.review = String(appState.settings.roundReviewRounds)
   router.push({ path: '/round', query })
 }
 
-/** 一轮学习每组考点词数（设置里可调，默认 5） */
+/** 一轮学习每组考点词数（首页与设置里都可调，1~100，默认 5） */
 const roundGroupSize = computed(() => {
   const n = Number(appState.settings.roundGroupSize)
-  return Number.isFinite(n) && n >= 1 ? Math.round(n) : 5
+  return Number.isFinite(n) && n >= 1 ? Math.min(100, Math.round(n)) : 5
 })
+/** 复习倍数：正篇学完后整批词再重复复习几遍（0~10，默认 1） */
+const reviewRoundsValue = computed(() => normalizeReviewRounds(appState.settings.roundReviewRounds, 1))
+const reviewRoundOptions = Array.from({ length: 11 }, (_, i) => i)
+const groupSizePresets = [5, 10, 20, 30]
+
+function setGroupSize(n: number): void {
+  const v = Math.max(1, Math.min(100, Math.round(Number(n) || 5)))
+  updateSettings({ roundGroupSize: v })
+}
+
+function onGroupSizeInput(ev: Event): void {
+  const el = ev.target as HTMLInputElement
+  setGroupSize(Number(el.value))
+  el.value = String(roundGroupSize.value)
+}
+
+function onReviewRoundsChange(ev: Event): void {
+  const n = normalizeReviewRounds(Number((ev.target as HTMLSelectElement).value), 1)
+  updateSettings({ roundReviewRounds: n })
+}
 /** 一轮学习在自由模式下的分组（按考点词分组，不是按替换词） */
 const roundChapter = ref(0)
 const roundFreeInfo = computed(() => pickFreeChapter(orderedActive.value, roundChapter.value, roundGroupSize.value))
@@ -265,6 +286,54 @@ const progressPercent = computed(() => {
             </div>
           </div>
 
+          <div class="learn-params-box">
+            <div class="learn-params-grid">
+              <div class="field">
+                <label for="home-group-size">一次学习多少个（考点词）</label>
+                <div class="param-input-line">
+                  <input
+                    id="home-group-size"
+                    class="input param-number"
+                    type="number"
+                    min="1"
+                    max="100"
+                    :value="roundGroupSize"
+                    @change="onGroupSizeInput"
+                  />
+                  <div class="preset-chips">
+                    <button
+                      v-for="p in groupSizePresets"
+                      :key="p"
+                      type="button"
+                      class="preset-chip"
+                      :class="{ on: roundGroupSize === p }"
+                      @click="setGroupSize(p)"
+                    >
+                      {{ p }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="field">
+                <label for="home-review-rounds">复习多少倍</label>
+                <select id="home-review-rounds" class="select" :value="reviewRoundsValue" @change="onReviewRoundsChange">
+                  <option v-for="n in reviewRoundOptions" :key="n" :value="n">
+                    {{ n === 0 ? '0 倍（只学正篇 1 遍，不再复习）' : n + ' 倍（复习 ' + n + ' 遍 · 共过 ' + (n + 1) + ' 遍）' }}
+                  </option>
+                </select>
+              </div>
+            </div>
+            <p class="learn-params-note">
+              <template v-if="reviewRoundsValue > 0">
+                本轮计划：{{ roundBatchSize }} 个考点词（约 {{ roundRepCount }} 个替换词）；跟写、默写、听写学完后，把这批词整批再复习
+                {{ reviewRoundsValue }} 遍（每遍都覆盖全部替换词，答错的题仍会当场重练）。
+              </template>
+              <template v-else>
+                本轮计划：{{ roundBatchSize }} 个考点词（约 {{ roundRepCount }} 个替换词）；只跟写、默写、听写各过一遍，不安排最后的整批复习。
+              </template>
+            </p>
+          </div>
+
           <p class="plan-hint">
             <template v-if="plan === 'smart'">
               <AppIcon name="bulb" :size="15" />
@@ -294,7 +363,9 @@ const progressPercent = computed(() => {
         <section class="card card-pad round-card">
           <div class="card-title-row">
             <h2>一轮学习</h2>
-            <span class="faint small">跟写 → 默写 → 听写 → 复习 · 同一考点词的替换词成组练</span>
+            <span class="faint small">
+              跟写 → 默写 → 听写{{ reviewRoundsValue > 0 ? ' → 整批复习 ' + reviewRoundsValue + ' 遍' : '（不额外复习）' }} · 同一考点词的替换词成组练
+            </span>
           </div>
           <ol class="round-flow">
             <li v-for="(st, i) in ROUND_STAGES" :key="st" class="flow-step">
@@ -613,6 +684,62 @@ const progressPercent = computed(() => {
 .card-title-row h2 {
   font-size: 16px;
   font-weight: 700;
+}
+.learn-params-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius, 12px);
+  background: var(--surface-2, var(--surface-3));
+  border: 1px dashed var(--border);
+}
+.learn-params-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr);
+  gap: 14px;
+}
+.learn-params-grid > .field {
+  min-width: 0;
+}
+.learn-params-grid .select {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+}
+.param-input-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.param-number {
+  width: 84px;
+  flex: none;
+}
+.preset-chips {
+  display: inline-flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.preset-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.preset-chip.on {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+.learn-params-note {
+  margin: 10px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-3);
 }
 .setup-grid {
   display: grid;
@@ -965,6 +1092,9 @@ const progressPercent = computed(() => {
   }
   .home-grid {
     grid-template-columns: 1fr;
+  }
+  .learn-params-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
   .setup-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));

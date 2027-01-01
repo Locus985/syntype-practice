@@ -169,6 +169,8 @@ export function summarizeStage(args: {
   skipped: Record<string, boolean | undefined>
   attempts: Record<string, number | undefined>
   durationMs: number
+  label?: string
+  pass?: number
 }): RoundStageStat {
   let firstCorrect = 0
   let firstWrong = 0
@@ -183,6 +185,8 @@ export function summarizeStage(args: {
   }
   return {
     stage: args.stage,
+    label: args.label,
+    pass: args.pass,
     total: args.items.length,
     firstCorrect,
     firstWrong,
@@ -368,6 +372,10 @@ export function typedFeedback(target: string, input: string): TypedChar[] {
 /** 单个板块的结算数据 */
 export interface RoundStageStat {
   stage: RoundStage
+  /** 展示名（如「复习第1遍」）；旧数据缺省时退回 ROUND_STAGE_META[stage].name */
+  label?: string
+  /** 第几遍（复习多遍时区分 1/2/…；正篇为 1） */
+  pass?: number
   /** 本板块覆盖的词数 */
   total: number
   /** 本板块内首次作答就命中的词数 */
@@ -431,4 +439,42 @@ export function nextStageOf(stage: RoundStage): RoundStage | null {
   const i = ROUND_STAGES.indexOf(stage)
   if (i < 0 || i >= ROUND_STAGES.length - 1) return null
   return ROUND_STAGES[i + 1]
+}
+
+/** 复习倍数合法范围：0 ~ 10（0 表示学完正篇后不安排整批复习） */
+export const MAX_REVIEW_ROUNDS = 10
+
+/** 复习倍数兜底：非数字按 fallback 处理，四舍五入并限制在 0~10 */
+export function normalizeReviewRounds(value: unknown, fallback = 1): number {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(0, Math.min(MAX_REVIEW_ROUNDS, Math.round(n)))
+}
+
+/** 一轮学习中的一个环节（复习多遍时每遍是独立环节、独立结算） */
+export interface StagePlanItem {
+  stage: RoundStage
+  /** 第几遍：正篇恒为 1；复习从 1 到 reviewRounds */
+  pass: number
+  /** 展示名：只复习 1 遍时仍叫「复习」，多遍时叫「复习第1遍」「复习第2遍」… */
+  label: string
+}
+
+/**
+ * 生成一轮学习的环节顺序：
+ * 跟写 → 默写 → 听写（正篇学 1 遍）→ 整批复习第 1 遍 → … → 整批复习第 N 遍。
+ * reviewRounds = 1 时就是原来的四板块；0 时不安排复习环节。
+ */
+export function buildStagePlan(reviewRounds: unknown): StagePlanItem[] {
+  const r = normalizeReviewRounds(reviewRounds, 1)
+  const base: StagePlanItem[] = [
+    { stage: 'follow', pass: 1, label: ROUND_STAGE_META.follow.name },
+    { stage: 'recall', pass: 1, label: ROUND_STAGE_META.recall.name },
+    { stage: 'dictation', pass: 1, label: ROUND_STAGE_META.dictation.name },
+  ]
+  const reviews: StagePlanItem[] = []
+  for (let p = 1; p <= r; p++) {
+    reviews.push({ stage: 'review', pass: p, label: r === 1 ? '复习' : `复习第${p}遍` })
+  }
+  return [...base, ...reviews]
 }

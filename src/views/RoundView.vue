@@ -22,14 +22,14 @@ import type { WordEntry } from '@/types'
 import { buildHint, getAcceptedList, judgeAnswer, normalizeAnswer } from '@/utils/text'
 import {
   ANY_REP,
-  ROUND_STAGES,
   ROUND_STAGE_META,
   buildReviewQueue,
   buildStageItems,
+  buildStagePlan,
   feedbackTypingCells,
   judgeExact,
   liveTypingCells,
-  nextStageOf,
+  normalizeReviewRounds,
   repItemKey,
   requeueItem,
   reviewStyleFor,
@@ -38,6 +38,7 @@ import {
   summarizeStage,
   type RoundItem,
   type RoundPromptStyle,
+  type StagePlanItem,
   type RoundStageStat,
   type TypingCell,
   type TypingMode,
@@ -58,6 +59,8 @@ interface SavedQuery {
   category: string
   freq: string
   chapter: number
+  /** URL 指定的复习倍数；null 表示用设置里的默认值 */
+  review: number | null
 }
 
 interface RoundState {
@@ -68,8 +71,12 @@ interface RoundState {
   wordIds: string[]
   /** 本轮每个考点词的替换词快照（本轮内固定，避免中途编辑词库把题打乱） */
   reps: Record<string, string[]>
-  /** 当前板块下标：0 跟写 / 1 默写 / 2 听写 / 3 复习 */
+  /** 当前环节在 stagePlan 里的下标（正篇 0~2，后面是复习第 1~N 遍） */
   stageIndex: number
+  /** 本轮复习倍数：正篇学完后整批词再重复复习几遍（0~10） */
+  reviewRounds: number
+  /** 当前是复习第几遍（非复习环节为 0） */
+  reviewPass: number
   /** 当前板块全部题目（固定顺序；同一考点词的替换词连续排在一起） */
   stageItems: RoundItem[]
   /** 当前板块待作答队列（当前题不在其中） */
@@ -120,6 +127,8 @@ const s = reactive<RoundState>({
   wordIds: [],
   reps: {},
   stageIndex: 0,
+  reviewRounds: 1,
+  reviewPass: 0,
   stageItems: [],
   stageQueue: [],
   currentKey: null,
@@ -161,7 +170,7 @@ const nowTick = ref(Date.now())
 const answerInput = ref<HTMLInputElement | null>(null)
 const mainEl = ref<HTMLElement | null>(null)
 
-let savedQuery: SavedQuery = { plan: 'smart', dict: '', category: '', freq: '', chapter: 0 }
+let savedQuery: SavedQuery = { plan: 'smart', dict: '', category: '', freq: '', chapter: 0, review: null }
 let autoNextTimer: number | null = null
 let focusTimer: number | null = null
 let tickTimer: number | null = null
@@ -181,15 +190,32 @@ const isFav = computed(() => !!curProgress.value?.favorite)
 const isMastered = computed(() => !!curProgress.value?.mastered)
 const isRetry = computed(() => s.currentIsRetry && !!s.currentId)
 
-const stageKey = computed(() => ROUND_STAGES[s.stageIndex] ?? 'follow')
+/** 本轮环节计划：跟写 → 默写 → 听写 → 整批复习第 1 遍 … 第 N 遍 */
+const stagePlan = computed<StagePlanItem[]>(() => buildStagePlan(s.reviewRounds))
+const stageCount = computed(() => stagePlan.value.length)
+const stageKey = computed(() => stagePlan.value[s.stageIndex]?.stage ?? 'follow')
 const stageMeta = computed(() => ROUND_STAGE_META[stageKey.value])
-const nextStageKey = computed(() => nextStageOf(stageKey.value))
+/** 当前环节展示名：复习 1 遍时叫「复习」，多遍时叫「复习第1遍」等 */
+const currentStageLabel = computed(() => stagePlan.value[s.stageIndex]?.label ?? stageMeta.value.name)
+/** 侧栏标题：跟写板块 / 复习板块（多遍复习时显示「复习第1遍」） */
+const stageBoardTitle = computed(() =>
+  stageKey.value === 'review' && s.reviewRounds > 1 ? currentStageLabel.value : `${stageMeta.value.name}板块`,
+)
+const nextPlanItem = computed<StagePlanItem | null>(() => stagePlan.value[s.stageIndex + 1] ?? null)
+const nextStageKey = computed(() => nextPlanItem.value?.stage ?? null)
+const nextStageLabel = computed(() => nextPlanItem.value?.label ?? '')
 const nextStageMeta = computed(() => (nextStageKey.value ? ROUND_STAGE_META[nextStageKey.value] : null))
+/** 结算页标题：「跟写板块完成」「复习板块完成」「复习第2遍完成」 */
+function stageDoneTitle(label: string): string {
+  return label.startsWith('复习第') ? `${label}完成` : `${label}板块完成`
+}
 
 /** 当前题的提示方式：跟写 / 默写 / 听写 */
 const promptType = computed<RoundPromptStyle>(() => s.currentStyle)
 const promptName = computed(() => ROUND_STAGE_META[promptType.value].name)
-const promptLabel = computed(() => (stageKey.value === 'review' ? `复习 · ${promptName.value}` : `${promptName.value}板块`))
+const promptLabel = computed(() =>
+  stageKey.value === 'review' ? `${currentStageLabel.value} · ${promptName.value}` : `${promptName.value}板块`,
+)
 const promptTip = computed(() => {
   if (promptType.value === 'follow') return '照着写出上面这个替换词'
   if (promptType.value === 'dictation') return '听发音，写出这个替换词'
@@ -297,7 +323,7 @@ const canAddAccepted = computed(() => {
   return !getAcceptedList(currentReps.value, e.accepted).some((a) => normalizeAnswer(a) === norm)
 })
 
-const nextLabel = computed(() => (s.stageQueue.length ? '下一题' : stageKey.value === 'review' ? '完成本轮' : '结束本板块'))
+const nextLabel = computed(() => (s.stageQueue.length ? '下一题' : nextPlanItem.value ? '结束本板块' : '完成本轮'))
 
 /** 右侧词表的考点词顺序：跟随本板块实际出题顺序（复习板块里出错考点词排最前，词表也跟着排最前） */
 const sideWordIds = computed(() => {
@@ -377,6 +403,10 @@ function readQuery(): SavedQuery {
     category: str(q.category),
     freq: str(q.freq),
     chapter: Math.max(0, Number(q.chapter) || 0),
+    review:
+      typeof q.review === 'string' && q.review.trim() !== '' && Number.isFinite(Number(q.review))
+        ? normalizeReviewRounds(Number(q.review), 1)
+        : null,
   }
 }
 
@@ -468,6 +498,7 @@ function beginRound(plan: Plan, ids: string[], chapterIndex: number, chapterCoun
     const e = wordMap.value.get(id)
     s.reps[id] = e ? e.replacements.slice() : []
   }
+  s.reviewRounds = savedQuery.review ?? normalizeReviewRounds(appState.settings.roundReviewRounds, 1)
   s.wrongIds = []
   s.skippedIds = []
   s.stages = []
@@ -484,6 +515,12 @@ function beginRound(plan: Plan, ids: string[], chapterIndex: number, chapterCoun
 // 板块与出题
 // ---------------------------------------------------------------------------
 function startStage(index: number): void {
+  const planItem = stagePlan.value[index]
+  if (!planItem) {
+    s.completedAll = true
+    finishRound()
+    return
+  }
   cancelSpeech()
   clearAutoNext()
   s.stageIndex = index
@@ -493,13 +530,16 @@ function startStage(index: number): void {
   s.stageHitRep = {}
   s.retryStyles = {}
   s.stageStartedAt = Date.now()
-  const stage = ROUND_STAGES[index]
+  const stage = planItem.stage
+  s.reviewPass = stage === 'review' ? planItem.pass : 0
   const replacementsOf = (id: string) => s.reps[id] ?? []
   let items: RoundItem[]
   if (stage === 'review') {
+    // 每一遍复习都覆盖整批词（学过的词整批多复习几遍）；之前错过/跳过的考点词排在前面
     const order = buildReviewQueue(s.wordIds, [...s.wrongIds, ...s.skippedIds])
     items = buildStageItems('review', { wordIds: s.wordIds, reviewWordIds: order, replacementsOf })
-    s.reviewPos = 0
+    // 第 1 遍从跟写开始，第 2 遍从默写开始，第 3 遍从听写开始，避免每遍的提示位置完全相同
+    s.reviewPos = (planItem.pass - 1) % 3
   } else {
     items = buildStageItems(stage, {
       wordIds: s.wordIds,
@@ -593,6 +633,8 @@ function collectStageStat(): RoundStageStat {
     skipped: s.stageSkipped,
     attempts: s.stageAttempts,
     durationMs: Math.max(0, Date.now() - s.stageStartedAt),
+    label: currentStageLabel.value,
+    pass: stageKey.value === 'review' ? s.reviewPass : 1,
   })
 }
 
@@ -620,9 +662,8 @@ function finishStage(): void {
 
 function nextStage(): void {
   if (s.phase !== 'stage-done') return
-  const nxt = nextStageKey.value
-  if (!nxt) return
-  startStage(ROUND_STAGES.indexOf(nxt))
+  if (!nextPlanItem.value) return
+  startStage(s.stageIndex + 1)
 }
 
 function finishRound(): void {
@@ -1126,21 +1167,21 @@ watch(
           <b>一轮学习</b>
           <span class="faint small">{{ planLabel }} · 本轮 {{ s.wordIds.length }} 个考点词 · {{ repTotal }} 个替换词</span>
         </div>
-        <ol class="stage-steps" aria-label="四个板块">
+        <ol class="stage-steps" aria-label="学习环节">
           <li
-            v-for="(st, i) in ROUND_STAGES"
-            :key="st"
+            v-for="(p, i) in stagePlan"
+            :key="p.stage + '-' + p.pass"
             class="stage-step"
             :class="{
               active: s.phase !== 'result' && i === s.stageIndex,
-              done: s.phase === 'result' ? s.stages.some((x) => x.stage === st) : i < s.stageIndex,
+              done: i < (s.phase === 'result' ? s.stages.length : s.stageIndex),
             }"
           >
             <span class="step-no">
-              <AppIcon v-if="s.phase === 'result' || i < s.stageIndex" name="check" :size="12" />
+              <AppIcon v-if="i < (s.phase === 'result' ? s.stages.length : s.stageIndex)" name="check" :size="12" />
               <template v-else>{{ i + 1 }}</template>
             </span>
-            <span class="step-name">{{ ROUND_STAGE_META[st].name }}</span>
+            <span class="step-name">{{ p.label }}</span>
           </li>
         </ol>
         <button class="btn btn-sm btn-outline" @click="endRound">结束本轮</button>
@@ -1393,9 +1434,9 @@ watch(
                 <AppIcon :name="lastStageStat && lastStageStat.firstWrong > 0 ? 'flag' : 'check-circle'" :size="28" />
               </div>
               <div>
-                <h2>{{ stageMeta.name }}板块完成</h2>
+                <h2>{{ stageDoneTitle(lastStageStat?.label || currentStageLabel) }}</h2>
                 <p class="muted small">
-                  {{ planLabel }} · 第 {{ s.stageIndex + 1 }}/4 板块 · 本板块 {{ lastStageStat?.total ?? 0 }} 题 · 用时
+                  {{ planLabel }} · 第 {{ s.stageIndex + 1 }}/{{ stageCount }} 环节 · 本环节 {{ lastStageStat?.total ?? 0 }} 题 · 用时
                   {{ formatDuration(lastStageStat?.durationMs ?? 0) }}
                 </p>
               </div>
@@ -1432,15 +1473,15 @@ watch(
             <div v-if="nextStageMeta && nextStageKey" class="sd-next">
               <div class="sd-next-info">
                 <div class="sd-next-title">
-                  <span class="tag tag-primary">下一板块 · {{ s.stageIndex + 2 }}/4</span>
-                  <b>{{ nextStageMeta.name }}</b>
+                  <span class="tag tag-primary">下一环节 · {{ s.stageIndex + 2 }}/{{ stageCount }}</span>
+                  <b>{{ nextStageLabel }}</b>
                   <span class="faint small">{{ nextStageMeta.short }}</span>
                 </div>
                 <p>{{ nextStageMeta.desc }}</p>
                 <p class="tiny faint">{{ nextStageMeta.tip }}</p>
               </div>
               <button class="btn btn-primary btn-lg" @click="nextStage">
-                进入{{ nextStageMeta.name }}
+                进入{{ nextStageLabel }}
                 <AppIcon name="arrow-right" :size="18" />
               </button>
             </div>
@@ -1459,9 +1500,9 @@ watch(
               <div>
                 <h2>{{ s.completedAll ? '本轮学习完成' : '本轮已结束' }}</h2>
                 <p class="muted small">
-                  {{ planLabel }} · 跟写 → 默写 → 听写 → 复习 · 本轮 {{ s.wordIds.length }} 个考点词（{{ repTotal }} 个替换词）· 用时
+                  {{ planLabel }} · {{ stagePlan.map((p) => p.label).join(' → ') }} · 本轮 {{ s.wordIds.length }} 个考点词（{{ repTotal }} 个替换词）· 用时
                   {{ formatDuration(roundTotals.durationMs) }}
-                  <template v-if="!s.completedAll"> · 四个板块没有全部走完</template>
+                  <template v-if="!s.completedAll"> · 学习环节没有全部走完</template>
                 </p>
               </div>
             </div>
@@ -1490,7 +1531,7 @@ watch(
             </div>
 
             <div class="stage-table-wrap">
-              <div class="fb-label">四个板块分别怎么样</div>
+              <div class="fb-label">各板块 / 各遍复习分别怎么样（共 {{ s.stages.length }} 个已完成环节）</div>
               <table class="stage-table">
                 <thead>
                   <tr>
@@ -1504,8 +1545,8 @@ watch(
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="row in s.stages" :key="row.stage">
-                    <td><b class="st-name">{{ ROUND_STAGE_META[row.stage].name }}</b></td>
+                  <tr v-for="(row, i) in s.stages" :key="(row.label ?? row.stage) + '-' + i">
+                    <td><b class="st-name">{{ row.label || ROUND_STAGE_META[row.stage].name }}</b></td>
                     <td>{{ row.total }}</td>
                     <td class="ok">{{ row.firstCorrect }}</td>
                     <td class="bad">{{ row.firstWrong }}</td>
@@ -1548,7 +1589,7 @@ watch(
               <router-link to="/" class="btn btn-ghost btn-lg">返回首页</router-link>
             </div>
             <p class="tiny faint rr-foot">
-              “只练本轮错词”= 只拿本轮没写对过的考点词，整组替换词重新走一遍 跟写 → 默写 → 听写 → 复习；“再来一轮”= 同样的考点词再来一遍，每组替换词都会全部重练；
+              “只练本轮错词”= 只拿本轮没写对过的考点词，整组替换词重新走一遍 {{ stagePlan.map((p) => p.label).join(' → ') }}；“再来一轮”= 同样的考点词再来一遍，每组替换词都会全部重练；
               “下一组”= {{ s.plan === 'smart' ? '按智能模式再取一批考点词' : '自由模式进入下一组' }}。
             </p>
           </section>
@@ -1558,8 +1599,8 @@ watch(
         <aside v-if="s.phase !== 'result'" class="round-side card">
           <div class="side-head">
             <div>
-              <b>{{ stageMeta.name }}板块</b>
-              <span class="faint small">第 {{ s.stageIndex + 1 }}/4 板块 · {{ s.wordIds.length }} 个考点词 · {{ stageTotal }} 题</span>
+              <b>{{ stageBoardTitle }}</b>
+              <span class="faint small">第 {{ s.stageIndex + 1 }}/{{ stageCount }} 环节 · {{ s.wordIds.length }} 个考点词 · {{ stageTotal }} 题</span>
             </div>
             <span class="side-say" :title="`播放当前题发音（${appState.settings.shortcuts.speak}）`" @click="speakCurrent">
               <AppIcon name="speaker" :size="17" />
@@ -1625,7 +1666,7 @@ watch(
         </div>
         <div class="rb-cell rb-stage">
           <span class="rb-dot"></span>
-          <span>第 {{ s.stageIndex + 1 }}/4 板块 · {{ stageMeta.name }}</span>
+          <span>第 {{ s.stageIndex + 1 }}/{{ stageCount }} 环节 · {{ currentStageLabel }}</span>
         </div>
         <div class="rb-keys">
           <span><kbd>空格</kbd> 提交</span><span><kbd>Enter</kbd> 也可</span>

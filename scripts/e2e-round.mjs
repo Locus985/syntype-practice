@@ -607,7 +607,7 @@ try {
   await wait(300)
   const rr2 = await txt('.rr-card')
   if (!rr2.includes('本轮已结束')) fail('中途结束应显示“本轮已结束”：' + rr2.slice(0, 80))
-  if (!rr2.includes('四个板块没有全部走完')) fail('提前结束的结果页没有说明板块未走完')
+  if (!rr2.includes('没有全部走完')) fail('提前结束的结果页没有说明板块未走完')
   const rows2 = await page.locator('.stage-table tbody tr').allInnerTexts()
   console.log('提前结束的板块表行数:', rows2.length, '·', rows2.map((r) => r.replace(/\s+/g, ' ').trim()).join(' ; '))
   if (rows2.length !== 1) fail('提前结束只应结算已开始的跟写板块，实际 ' + rows2.length + ' 行')

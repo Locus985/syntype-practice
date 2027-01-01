@@ -90,10 +90,10 @@ function normalizeSettings(raw: any): Settings {
     const n = Number(merged.chapterSize)
     merged.chapterSize = Number.isFinite(n) && n >= 1 ? Math.min(200, Math.round(n)) : DEFAULT_SETTINGS.chapterSize
   }
-  if (![3, 5, 8, 10].includes(merged.roundGroupSize)) {
-    const n = Number(merged.roundGroupSize)
-    merged.roundGroupSize = Number.isFinite(n) && n >= 1 ? Math.min(20, Math.round(n)) : DEFAULT_SETTINGS.roundGroupSize
-  }
+  const g = Number(merged.roundGroupSize)
+  merged.roundGroupSize = Number.isFinite(g) && g >= 1 ? Math.min(100, Math.round(g)) : DEFAULT_SETTINGS.roundGroupSize
+  const rr = Number(merged.roundReviewRounds)
+  merged.roundReviewRounds = Number.isFinite(rr) && rr >= 0 ? Math.min(10, Math.round(rr)) : DEFAULT_SETTINGS.roundReviewRounds
   if (!['light', 'dark', 'system'].includes(merged.theme)) merged.theme = 'light'
   if (!['en-US', 'en-GB'].includes(merged.speechAccent)) merged.speechAccent = 'en-US'
   return merged
