@@ -53,6 +53,24 @@ const fail = (msg) => {
   throw new Error(msg)
 }
 const txt = async (sel) => (await page.locator(sel).first().innerText()).replace(/\s+/g, ' ').trim()
+const readKv = async (key) =>
+  page.evaluate(
+    (k) =>
+      new Promise((resolve, reject) => {
+        const req = indexedDB.open('syntype-db')
+        req.onsuccess = () => {
+          const db = req.result
+          const get = db.transaction('kv', 'readonly').objectStore('kv').get(k)
+          get.onsuccess = () => {
+            resolve(get.result?.value ?? null)
+            db.close()
+          }
+          get.onerror = () => reject(get.error)
+        }
+        req.onerror = () => reject(req.error)
+      }),
+    key,
+  )
 
 /** 当前题单词行上每一格（字符 + 样式类） */
 const cells = () =>
@@ -602,16 +620,26 @@ try {
   const escCells = await cells()
   if (escCells.map((c) => c.ch).join('') !== 'crucial') fail('按 Esc 显示答案后没有把正确拼写标在单词行上')
   await shot(page, 'retry-round-esc')
-  await page.locator('.round-top .btn', { hasText: '结束本轮' }).click()
-  await page.waitForSelector('.rr-card', { timeout: 5000 })
+  await page.locator('.round-top .exit-round-btn').click()
+  await page.waitForSelector('#resume-round-card', { timeout: 5000 })
   await wait(300)
-  const rr2 = await txt('.rr-card')
-  if (!rr2.includes('本轮已结束')) fail('中途结束应显示“本轮已结束”：' + rr2.slice(0, 80))
-  if (!rr2.includes('没有全部走完')) fail('提前结束的结果页没有说明板块未走完')
-  const rows2 = await page.locator('.stage-table tbody tr').allInnerTexts()
-  console.log('提前结束的板块表行数:', rows2.length, '·', rows2.map((r) => r.replace(/\s+/g, ' ').trim()).join(' ; '))
-  if (rows2.length !== 1) fail('提前结束只应结算已开始的跟写板块，实际 ' + rows2.length + ' 行')
-  await shot(page, 'result-early-end')
+  if (await page.locator('.rr-card').count()) fail('中途退出不应出现结果页')
+  const draftAtExit = await readKv('roundDraft')
+  if (!draftAtExit || draftAtExit.phase !== 'feedback') fail('中途退出后应保存 feedback 阶段的草稿：' + JSON.stringify(draftAtExit?.phase))
+  const reportsAtExit = (await readKv('roundReports')) || []
+  if (reportsAtExit.length !== 1) fail('中途退出不应新增学习报告，当前报告数应为 1，实际 ' + reportsAtExit.length)
+  console.log('中途退出验证通过：回到首页出现接着学卡片、未生成报告、草稿 phase=feedback')
+  await shot(page, 'exit-saved-draft-home')
+  // 接着上次继续学：应回到刚保存的那道 feedback 题
+  await page.locator('#resume-round-btn').click()
+  await page.waitForSelector('.rq-feedback', { timeout: 5000 })
+  await wait(300)
+  if ((await ctxWord()) !== 'important' || (await cellText()) !== 'crucial') {
+    fail('接着上次继续学未回到 important / crucial：' + (await ctxWord()) + ' / ' + (await cellText()))
+  }
+  if (!(await txt('.rq-feedback')).includes('已显示答案')) fail('恢复后未还原显示答案的反馈状态')
+  console.log('接着上次继续学验证通过：回到原题反馈页')
+  await shot(page, 'resume-after-early-exit')
   // 中途结束时只按了 Esc 显示答案（记一次未命中）、没有后续答对 → 该考点词应实实在在躺在错词本里
   const nb2 = await context.newPage()
   await nb2.goto(BASE + '/#/notebook?tab=wrong', { waitUntil: 'networkidle' })
@@ -629,7 +657,7 @@ try {
   await page.locator('.set-row', { hasText: '一轮学习每组考点词数' }).locator('select').selectOption('3')
   await wait(250)
   // 演示词典 16 个词，每组 3 个 → 第 6 组只剩最后 1 个词 rare（3 个替换词），方便完整走一轮
-  await page.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=5', { waitUntil: 'networkidle' })
+  await page.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=5&fresh=1', { waitUntil: 'networkidle' })
   await page.waitForSelector('.rq-card', { timeout: 6000 })
   await wait(500)
   const allTitle = await txt('.round-title')
@@ -753,7 +781,7 @@ try {
   await page.waitForSelector('.settings-page')
   await page.getByRole('button', { name: '深色', exact: true }).click()
   await wait(250)
-  await page.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=0', { waitUntil: 'networkidle' })
+  await page.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=0&fresh=1', { waitUntil: 'networkidle' })
   await page.waitForSelector('.rq-card', { timeout: 6000 })
   await wait(450)
   await page.locator('.wt-line').click()
@@ -790,7 +818,7 @@ try {
   const homeOverflow = await mp.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
   console.log('手机首页横向溢出:', homeOverflow, 'px')
   await mp.screenshot({ path: resolve(SHOTS, 'round2-mobile-home.png'), fullPage: false })
-  await mp.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=0', { waitUntil: 'networkidle' })
+  await mp.goto(BASE + '/#/round?plan=free&dict=dict-demo&chapter=0&fresh=1', { waitUntil: 'networkidle' })
   await mp.waitForSelector('.rq-card', { timeout: 6000 })
   await wait(500)
   const roundOverflow = await mp.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)

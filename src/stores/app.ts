@@ -26,6 +26,13 @@ import {
 } from '@/utils/study'
 import { uid } from '@/utils/id'
 import { buildBackupPayload, backupToText, parseBackupText } from '@/utils/backup'
+import {
+  MAX_SAVED_REPORTS,
+  validateRoundDraft,
+  validateStudyReport,
+  type RoundDraft,
+  type StudyReport,
+} from '@/utils/roundReport'
 
 export interface ToastItem {
   id: number
@@ -41,6 +48,10 @@ interface AppState {
   progress: ProgressMap
   settings: Settings
   dailyStats: Record<string, DailyStat>
+  /** 未学完的一轮草稿（中途退出不生成报告，下次可接着学） */
+  roundDraft: RoundDraft | null
+  /** 已保存的完整学习报告（新的在前） */
+  roundReports: StudyReport[]
   toasts: ToastItem[]
 }
 
@@ -52,6 +63,8 @@ export const appState = reactive<AppState>({
   progress: {},
   settings: { ...DEFAULT_SETTINGS, shortcuts: { ...DEFAULT_SETTINGS.shortcuts } },
   dailyStats: {},
+  roundDraft: null,
+  roundReports: [],
   toasts: [],
 })
 
@@ -94,6 +107,10 @@ function normalizeSettings(raw: any): Settings {
   merged.roundGroupSize = Number.isFinite(g) && g >= 1 ? Math.min(100, Math.round(g)) : DEFAULT_SETTINGS.roundGroupSize
   const rr = Number(merged.roundReviewRounds)
   merged.roundReviewRounds = Number.isFinite(rr) && rr >= 0 ? Math.min(10, Math.round(rr)) : DEFAULT_SETTINGS.roundReviewRounds
+  merged.autoSaveRoundReport =
+    typeof merged.autoSaveRoundReport === 'boolean'
+      ? merged.autoSaveRoundReport
+      : DEFAULT_SETTINGS.autoSaveRoundReport
   if (!['light', 'dark', 'system'].includes(merged.theme)) merged.theme = 'light'
   if (!['en-US', 'en-GB'].includes(merged.speechAccent)) merged.speechAccent = 'en-US'
   return merged
@@ -139,13 +156,15 @@ export async function initApp(): Promise<void> {
   if (initialized) return
   initialized = true
   try {
-    const [words, dicts, progressList, settingsRaw, statsRaw, seeded] = await Promise.all([
+    const [words, dicts, progressList, settingsRaw, statsRaw, seeded, draftRaw, reportsRaw] = await Promise.all([
       db.getAllWords(),
       db.getAllDicts(),
       db.getAllProgress(),
       db.getKV<Settings>('settings'),
       db.getKV<Record<string, DailyStat>>('dailyStats'),
       db.getKV<boolean>('seeded'),
+      db.getKV<RoundDraft>('roundDraft'),
+      db.getKV<StudyReport[]>('roundReports'),
     ])
 
     let finalWords = words
@@ -196,6 +215,10 @@ export async function initApp(): Promise<void> {
     appState.progress = map
     appState.settings = normalizeSettings(settingsRaw)
     appState.dailyStats = statsRaw && typeof statsRaw === 'object' ? statsRaw : {}
+    appState.roundDraft = validateRoundDraft(draftRaw)
+    appState.roundReports = Array.isArray(reportsRaw)
+      ? reportsRaw.map(validateStudyReport).filter((r): r is StudyReport => r !== null).slice(0, MAX_SAVED_REPORTS)
+      : []
     applyTheme()
 
     if (typeof window !== 'undefined' && window.matchMedia) {
@@ -480,6 +503,66 @@ export async function clearAllRecords(): Promise<void> {
   await db.deleteProgress(ids).catch(() => {})
   appState.dailyStats = {}
   await db.setKV('dailyStats', {}).catch(() => {})
+  appState.roundDraft = null
+  appState.roundReports = []
+  await db.deleteKV('roundDraft').catch(() => {})
+  await db.deleteKV('roundReports').catch(() => {})
+}
+
+// ---------------------------------------------------------------------------
+// 一轮学习：未完成草稿与完整报告
+// ---------------------------------------------------------------------------
+/** 保存未完成草稿（只存草稿，不生成任何报告） */
+export async function saveRoundDraft(draft: RoundDraft): Promise<void> {
+  const clean = validateRoundDraft(plain(draft))
+  if (!clean) return
+  appState.roundDraft = clean
+  try {
+    await db.setKV('roundDraft', plain(clean))
+  } catch (e) {
+    pushToast('学习进度自动保存失败：' + errMsg(e), 'error', 3200)
+  }
+}
+
+/** 清除未完成草稿（主动放弃或整轮完整完成时调用） */
+export async function clearRoundDraft(): Promise<void> {
+  appState.roundDraft = null
+  try {
+    await db.deleteKV('roundDraft')
+  } catch (e) {
+    pushToast('清除未完成进度失败：' + errMsg(e), 'error')
+  }
+}
+
+/** 保存一份完整报告（同一轮去重，最多保留 MAX_SAVED_REPORTS 份） */
+export async function saveRoundReport(report: StudyReport): Promise<boolean> {
+  const clean = validateStudyReport(plain(report))
+  if (!clean) {
+    pushToast('这份报告不是完整一轮的报告，未保存。', 'info')
+    return false
+  }
+  const next = [clean, ...appState.roundReports.filter((r) => r.id !== clean.id && r.roundId !== clean.roundId)].slice(
+    0,
+    MAX_SAVED_REPORTS,
+  )
+  try {
+    await db.setKV('roundReports', plain(next))
+    appState.roundReports = next
+    return true
+  } catch (e) {
+    pushToast('学习报告保存失败：' + errMsg(e), 'error')
+    return false
+  }
+}
+
+export async function deleteRoundReport(id: string): Promise<void> {
+  const next = appState.roundReports.filter((r) => r.id !== id)
+  try {
+    await db.setKV('roundReports', plain(next))
+    appState.roundReports = next
+  } catch (e) {
+    pushToast('删除报告失败：' + errMsg(e), 'error')
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -492,6 +575,7 @@ export function createBackupText(): string {
     progress: appState.progress,
     settings: appState.settings,
     dailyStats: appState.dailyStats,
+    roundReports: appState.roundReports,
   })
   return backupToText(payload)
 }
@@ -504,6 +588,7 @@ export async function restoreFromBackup(text: string): Promise<{ words: number; 
   await db.putProgressBatch(parsed.progressList.map((p) => plain(p)))
   await db.setKV('settings', plain(parsed.settings))
   await db.setKV('dailyStats', plain(parsed.dailyStats))
+  await db.setKV('roundReports', plain(parsed.roundReports ?? []))
   await db.setKV('seeded', true)
 
   appState.words = parsed.words.map((w) => ({ ...w }))
@@ -513,6 +598,8 @@ export async function restoreFromBackup(text: string): Promise<{ words: number; 
   appState.progress = map
   appState.settings = { ...parsed.settings, shortcuts: { ...parsed.settings.shortcuts } }
   appState.dailyStats = parsed.dailyStats
+  appState.roundReports = (parsed.roundReports ?? []).map((r) => ({ ...r }))
+  appState.roundDraft = null
   applyTheme()
   return { words: appState.words.length, dicts: appState.dicts.length }
 }
@@ -533,6 +620,8 @@ export async function resetAllData(): Promise<void> {
   appState.dicts = seedDicts.map((d) => ({ ...d }))
   appState.progress = {}
   appState.dailyStats = {}
+  appState.roundDraft = null
+  appState.roundReports = []
   appState.settings = { ...DEFAULT_SETTINGS, shortcuts: { ...DEFAULT_SETTINGS.shortcuts } }
   for (const d of seedDicts) await db.putDict(d)
   await db.putWords(seedWords)

@@ -2,6 +2,7 @@
 import type { DailyStat, DictMeta, Settings, WordEntry, WordProgress } from '@/types'
 import { DEFAULT_SETTINGS } from '@/types'
 import type { BackupPayload } from '@/db/database'
+import { validateStudyReport, type StudyReport } from '@/utils/roundReport'
 
 export function buildBackupPayload(data: {
   words: WordEntry[]
@@ -9,6 +10,7 @@ export function buildBackupPayload(data: {
   progress: Record<string, WordProgress>
   settings: Settings
   dailyStats: Record<string, DailyStat>
+  roundReports?: StudyReport[]
 }): BackupPayload {
   return {
     app: 'SynType',
@@ -19,6 +21,7 @@ export function buildBackupPayload(data: {
     progress: Object.values(data.progress),
     settings: data.settings,
     dailyStats: data.dailyStats,
+    roundReports: data.roundReports ?? [],
   }
 }
 
@@ -88,6 +91,8 @@ function mergeSettings(raw: any): Settings {
   return {
     ...DEFAULT_SETTINGS,
     ...s,
+    autoSaveRoundReport:
+      typeof s.autoSaveRoundReport === 'boolean' ? s.autoSaveRoundReport : DEFAULT_SETTINGS.autoSaveRoundReport,
     shortcuts: { ...DEFAULT_SETTINGS.shortcuts, ...(s.shortcuts ?? {}) },
   }
 }
@@ -156,5 +161,8 @@ export function parseBackupText(text: string): BackupPayload & { progressList: W
     progressList,
     settings: mergeSettings(parsed.settings),
     dailyStats,
+    roundReports: (Array.isArray(parsed.roundReports) ? (parsed.roundReports as unknown[]) : [])
+      .map((x: unknown) => validateStudyReport(x))
+      .filter((r): r is StudyReport => r !== null),
   }
 }

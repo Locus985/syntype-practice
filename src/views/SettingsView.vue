@@ -126,7 +126,7 @@ const storageInfo = ref('')
 function exportBackup() {
   const text = createBackupText()
   downloadText(stampedName('SynType-完整备份', 'json'), text, 'application/json;charset=utf-8')
-  pushToast('完整备份已导出（词库 + 学习记录 + 设置）', 'success', 2600)
+  pushToast('完整备份已导出（词库 + 学习记录 + 学习报告 + 设置）', 'success', 2600)
 }
 
 function pickBackup() {
@@ -154,7 +154,7 @@ async function onBackupFile(e: Event) {
 }
 
 async function onClearRecords() {
-  if (!window.confirm('清除所有学习记录（错词本、收藏、已掌握、统计、每日用时）？\n词库与设置会保留，此操作无法撤销。')) return
+  if (!window.confirm('清除所有学习记录（错词本、收藏、已掌握、统计、每日用时、未学完草稿、已保存的学习报告）？\n词库与设置会保留，此操作无法撤销。')) return
   await clearAllRecords()
   pushToast('学习记录已清空', 'info', 2000)
 }
@@ -264,6 +264,24 @@ onBeforeUnmount(() => {
         >
           <option v-for="n in reviewRoundsOptions" :key="n" :value="n">{{ n === 0 ? '0 倍（不复习）' : n + ' 倍（复习 ' + n + ' 遍）' }}</option>
         </select>
+      </div>
+
+      <div class="set-row" id="setting-auto-save-report">
+        <div class="set-text">
+          <b>自动保存学习报告</b>
+          <span>
+            默认开启：只有完整走完一轮（含你选的全部复习遍数）才生成完整学习报告并自动存进「学习报告」页。中途退出不生成报告，进度会保存下来供下次接着学；关闭自动保存后，完成页仍会显示本次报告，可手动点「保存这份学习报告」。
+          </span>
+        </div>
+        <label class="switch">
+          <input
+            id="auto-save-round-report"
+            type="checkbox"
+            :checked="appState.settings.autoSaveRoundReport"
+            @change="updateSettings({ autoSaveRoundReport: ($event.target as HTMLInputElement).checked })"
+          />
+          <span class="slider"></span>
+        </label>
       </div>
 
       <div class="set-row">
@@ -495,7 +513,7 @@ onBeforeUnmount(() => {
       <div class="set-row">
         <div class="set-text">
           <b>导出完整备份</b>
-          <span>把全部词库、学习记录（错词本、收藏、已掌握、复习进度）、设置和每日统计导出成一个 JSON 文件。换设备或换浏览器时用它恢复。</span>
+          <span>把全部词库、学习记录（错词本、收藏、已掌握、复习进度）、已保存的完整学习报告、设置和每日统计导出成一个 JSON 文件。换设备或换浏览器时用它恢复。</span>
         </div>
         <button class="btn btn-primary" @click="exportBackup"><AppIcon name="save" :size="15" /> 导出备份</button>
       </div>
@@ -514,7 +532,7 @@ onBeforeUnmount(() => {
       <div class="set-row">
         <div class="set-text">
           <b>清除所有学习记录</b>
-          <span>清空错词本、收藏、已掌握、复习进度、学习统计和每日用时；词库与设置保留。</span>
+          <span>清空错词本、收藏、已掌握、复习进度、学习统计、每日用时、未学完草稿和已保存的学习报告；词库与设置保留。</span>
         </div>
         <button class="btn btn-outline" @click="onClearRecords"><AppIcon name="refresh" :size="15" /> 清除学习记录</button>
       </div>

@@ -10,6 +10,7 @@ const navItems = [
   { to: '/', label: '首页' },
   { to: '/words', label: '词库' },
   { to: '/notebook', label: '错词本' },
+  { to: '/reports', label: '学习报告' },
   { to: '/settings', label: '设置' },
 ]
 

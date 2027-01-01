@@ -2,7 +2,8 @@
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
-import { appState, summary, todayStat, updateSettings } from '@/stores/app'
+import { appState, clearRoundDraft, pushToast, summary, todayStat, updateSettings } from '@/stores/app'
+import { summarizeDraft } from '@/utils/roundReport'
 import { CATEGORIES, FREQUENCIES, MODE_META, type PracticeMode } from '@/types'
 import { dateKey, formatDuration, pickFreeChapter, pickSmartQueue, sortByLibraryOrder } from '@/utils/study'
 import { ROUND_STAGES, ROUND_STAGE_META, normalizeReviewRounds } from '@/utils/round'
@@ -81,13 +82,41 @@ function goChapter(delta: number) {
 /** 一轮学习：跟写 → 默写 → 听写 → 复习，同一批考点词的替换词成组连续练 */
 function startRound() {
   if (!activeWords.value.length) return
-  const query: Record<string, string> = { plan: plan.value }
+  if (appState.roundDraft) {
+    const ok = window.confirm(
+      '你有一轮学习还没学完。开始新一轮会覆盖这份未完成的进度（已经答过的词和错词本记录保留）。\n\n如果想接着上次继续，请点「取消」，再用上方的「接着上次继续学」。确定开始新一轮吗？',
+    )
+    if (!ok) return
+  }
+  const query: Record<string, string> = { plan: plan.value, fresh: '1' }
   if (dictId.value) query.dict = dictId.value
   if (category.value) query.category = category.value
   if (frequency.value) query.freq = frequency.value
   if (plan.value === 'free') query.chapter = String(roundFreeInfo.value.index)
   query.review = String(appState.settings.roundReviewRounds)
   router.push({ path: '/round', query })
+}
+
+/** 未完成一轮草稿的摘要（用于首页接着学卡片） */
+const draftSummary = computed(() => (appState.roundDraft ? summarizeDraft(appState.roundDraft) : null))
+
+function continueDraft(): void {
+  if (!appState.roundDraft) return
+  router.push({ path: '/round', query: { resume: '1' } })
+}
+
+async function discardDraft(): Promise<void> {
+  if (!appState.roundDraft) return
+  if (!window.confirm('放弃这份没学完的学习进度？\n之前已经答过的词、错词本和每日统计会保留，只是下次不再接着这一轮。')) return
+  await clearRoundDraft()
+  pushToast('已放弃未完成的进度，可以开始新一轮学习。', 'info', 2200)
+}
+
+function formatDraftTime(ts: number): string {
+  const d = new Date(ts)
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${d.getMonth() + 1}月${d.getDate()}日 ${hh}:${mm}`
 }
 
 /** 一轮学习每组考点词数（首页与设置里都可调，1~100，默认 5） */
@@ -229,6 +258,31 @@ const progressPercent = computed(() => {
           </div>
         </div>
       </aside>
+    </section>
+
+    <!-- 未学完的一轮：接着上次继续学（不计完成、不出报告） -->
+    <section v-if="draftSummary" id="resume-round-card" class="card card-pad resume-round-card">
+      <div class="resume-main">
+        <div class="resume-title-row">
+          <h2><AppIcon name="refresh" :size="19" /> 有一轮学习还没学完</h2>
+          <span class="tag tag-primary">不算完成 · 不出报告</span>
+        </div>
+        <p class="resume-desc">
+          进度：第 <b>{{ draftSummary.stageIndex + 1 }}</b> / {{ draftSummary.stageCount }} 环节（<b>{{ draftSummary.stageLabel }}</b>）· 本环节已做
+          <b>{{ draftSummary.stageDoneCount }}</b> / {{ draftSummary.stageTotal }} 题 · 共 {{ draftSummary.wordCount }} 个考点词 · 复习倍数
+          {{ draftSummary.reviewRounds }} 倍
+        </p>
+        <div class="resume-bar-row">
+          <div class="progress-bar resume-bar"><div class="progress-fill" :style="{ width: draftSummary.overallPct + '%' }"></div></div>
+          <span class="faint small">约 {{ draftSummary.overallPct }}% · 上次学到 {{ formatDraftTime(draftSummary.updatedAt) }}</span>
+        </div>
+      </div>
+      <div class="resume-actions">
+        <button id="resume-round-btn" class="btn btn-primary btn-lg" @click="continueDraft">
+          接着上次继续学 <AppIcon name="arrow-right" :size="17" />
+        </button>
+        <button class="btn btn-ghost btn-sm" @click="discardDraft">放弃这份进度</button>
+      </div>
     </section>
 
     <div v-if="!appState.words.length" class="card card-pad empty-block">
@@ -512,6 +566,14 @@ const progressPercent = computed(() => {
               </span>
               <AppIcon name="chevron-right" :size="16" />
             </router-link>
+            <router-link to="/reports" class="quick-link">
+              <span class="quick-icon"><AppIcon name="list" :size="18" /></span>
+              <span>
+                <b>学习报告</b>
+                <em>已保存 {{ appState.roundReports.length }} 份完整学习报告</em>
+              </span>
+              <AppIcon name="chevron-right" :size="16" />
+            </router-link>
             <router-link to="/settings" class="quick-link">
               <span class="quick-icon"><AppIcon name="settings" :size="18" /></span>
               <span>
@@ -554,6 +616,68 @@ const progressPercent = computed(() => {
 </template>
 
 <style scoped>
+.resume-round-card {
+  margin-bottom: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+  background: linear-gradient(135deg, var(--primary-soft), var(--surface) 65%);
+}
+.resume-main {
+  flex: 1;
+  min-width: 0;
+}
+.resume-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+.resume-title-row h2 {
+  margin: 0;
+  font-size: 18px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.resume-desc {
+  margin: 0 0 10px;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.65;
+}
+.resume-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.resume-bar {
+  width: 220px;
+  max-width: 100%;
+  margin: 0;
+}
+.resume-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  flex: none;
+}
+@media (max-width: 720px) {
+  .resume-round-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
+  }
+  .resume-actions {
+    align-items: stretch;
+  }
+}
+
 .hero {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.85fr);

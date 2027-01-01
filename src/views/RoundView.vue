@@ -11,13 +11,26 @@ import AppIcon from '@/components/AppIcon.vue'
 import {
   addAcceptedAnswer,
   appState,
+  clearRoundDraft,
   progressOf,
   pushToast,
   recordAnswer,
+  saveRoundDraft,
+  saveRoundReport,
   setWordMastered,
   toggleFavorite,
   wordMap,
 } from '@/stores/app'
+import { uid } from '@/utils/id'
+import {
+  buildStudyReport,
+  canGenerateStudyReport,
+  scopeMatchesDraft,
+  validateRoundDraft,
+  type DraftPhase,
+  type RoundDraft,
+  type StudyReport,
+} from '@/utils/roundReport'
 import type { WordEntry } from '@/types'
 import { buildHint, getAcceptedList, judgeAnswer, normalizeAnswer } from '@/utils/text'
 import {
@@ -64,6 +77,8 @@ interface SavedQuery {
 }
 
 interface RoundState {
+  /** 本轮唯一标识：刷新或重新进入时用来匹配未完成的草稿 */
+  roundId: string
   plan: Plan
   chapterIndex: number
   chapterCount: number
@@ -121,6 +136,7 @@ interface RoundState {
 }
 
 const s = reactive<RoundState>({
+  roundId: '',
   plan: 'smart',
   chapterIndex: 0,
   chapterCount: 1,
@@ -171,9 +187,12 @@ const answerInput = ref<HTMLInputElement | null>(null)
 const mainEl = ref<HTMLElement | null>(null)
 
 let savedQuery: SavedQuery = { plan: 'smart', dict: '', category: '', freq: '', chapter: 0, review: null }
+/** 完整走完后生成的报告（是否落盘取决于设置 / 手动保存） */
+const completedReport = ref<StudyReport | null>(null)
 let autoNextTimer: number | null = null
 let focusTimer: number | null = null
 let tickTimer: number | null = null
+let draftTimer: number | null = null
 
 const speechSupported = isSpeechSupported()
 
@@ -293,8 +312,29 @@ const roundTotals = computed(() => summarizeRound(s.stages))
 
 const roundWrongIds = computed(() => {
   const ok = new Set(s.wordIds)
-  return s.wrongIds.filter((id) => ok.has(id) && wordMap.value.has(id))
+  return s.wrongIds.filter((id) => ok.has(id))
 })
+
+function reportWordText(id: string): string {
+  return completedReport.value?.words.find((w) => w.id === id)?.word || wordMap.value.get(id)?.word || id
+}
+
+function reportRepsText(id: string): string {
+  return (
+    completedReport.value?.words.find((w) => w.id === id)?.replacements.join(' / ') ||
+    wordMap.value.get(id)?.replacements.join(' / ') ||
+    ''
+  )
+}
+
+const isCurrentReportSaved = computed(
+  () => !!completedReport.value && appState.roundReports.some((r) => r.id === completedReport.value!.id),
+)
+
+const reportPageLink = computed(() => ({
+  path: '/reports',
+  query: completedReport.value ? { id: completedReport.value.id } : {},
+}))
 
 /** 提示用的目标词：听写 / 默写全部揭示目标词字母；默写任意一个取最短的替换词；跟写不需要提示 */
 const hintTarget = computed(() => {
@@ -432,11 +472,54 @@ function roundGroupSize(): number {
   return Number.isFinite(n) && n >= 1 ? Math.round(n) : 5
 }
 
-function startFromQuery(): void {
+function baseRouteQuery(): Record<string, string> {
+  const q: Record<string, string> = { plan: s.plan || savedQuery.plan || 'smart', review: String(s.reviewRounds) }
+  if (savedQuery.dict) q.dict = savedQuery.dict
+  if (savedQuery.category) q.category = savedQuery.category
+  if (savedQuery.freq) q.freq = savedQuery.freq
+  if ((s.plan || savedQuery.plan) === 'free') q.chapter = String(s.chapterIndex)
+  return q
+}
+
+/** 路由进入时的总入口：优先恢复未完成草稿；只有全新开始参数才另起一轮 */
+function startFromRoute(): void {
   cancelSpeech()
   clearAutoNext()
   savedQuery = readQuery()
   const q = savedQuery
+
+  const doneId = typeof route.query.done === 'string' ? route.query.done : ''
+  if (doneId) {
+    const found = appState.roundReports.find((r) => r.id === doneId)
+    if (found) {
+      restoreResultFromReport(found)
+      return
+    }
+    s.completedAll = false
+    s.emptyReason =
+      '这份报告没有保存到本地（可能当时关闭了「自动保存学习报告」且刷新前没有手动保存，或报告已被删除）。已答过的词、错词本和每日统计仍然保留。'
+    s.phase = 'empty'
+    return
+  }
+
+  const draft = validateRoundDraft(appState.roundDraft)
+  if (draft) {
+    const wantResume =
+      route.query.resume === '1' ||
+      String(route.query.rid || '') === draft.roundId ||
+      (!route.query.fresh && scopeMatchesDraft(q, draft))
+    if (wantResume) {
+      restoreFromDraft(draft)
+      return
+    }
+  }
+
+  startFreshFromQuery(q)
+}
+
+function startFreshFromQuery(q: SavedQuery): void {
+  cancelSpeech()
+  clearAutoNext()
   const candidates = getCandidates(q)
   const groupSize = roundGroupSize()
 
@@ -489,6 +572,8 @@ function beginRound(plan: Plan, ids: string[], chapterIndex: number, chapterCoun
     s.emptyReason = '选中的词条没有可练的替换词（可能已被删除），请返回首页重新选择。'
     return
   }
+  s.roundId = uid('round')
+  completedReport.value = null
   s.plan = plan
   s.chapterIndex = chapterIndex
   s.chapterCount = chapterCount
@@ -509,6 +594,178 @@ function beginRound(plan: Plan, ids: string[], chapterIndex: number, chapterCoun
   s.completedAll = false
   s.emptyReason = ''
   startStage(0)
+  router.replace({ path: '/round', query: { ...baseRouteQuery(), rid: s.roundId } }).catch(() => {})
+  void saveDraftNow()
+}
+
+/** 把内存中的实时进度组装成草稿（只用于未完成阶段） */
+function buildDraftSnapshot(): RoundDraft | null {
+  const phase = s.phase
+  if (
+    s.completedAll ||
+    (phase !== 'answer' && phase !== 'feedback' && phase !== 'stage-done') ||
+    !s.wordIds.length ||
+    !s.roundId
+  ) {
+    return null
+  }
+  const now = Date.now()
+  const reps: Record<string, string[]> = {}
+  for (const id of s.wordIds) reps[id] = (s.reps[id] ?? []).slice()
+  return {
+    version: 1,
+    roundId: s.roundId,
+    plan: s.plan,
+    dict: savedQuery.dict,
+    category: savedQuery.category,
+    freq: savedQuery.freq,
+    chapterIndex: s.chapterIndex,
+    chapterCount: s.chapterCount,
+    reviewRounds: s.reviewRounds,
+    wordIds: s.wordIds.slice(),
+    reps,
+    stageIndex: s.stageIndex,
+    reviewPass: s.reviewPass,
+    stageItems: s.stageItems.map((it) => ({ ...it })),
+    stageQueue: s.stageQueue.map((it) => ({ ...it })),
+    currentKey: s.currentKey,
+    currentId: s.currentId,
+    currentRepIdx: s.currentRepIdx,
+    currentStyle: s.currentStyle,
+    currentIsRetry: s.currentIsRetry,
+    phase: phase as DraftPhase,
+    elapsedMs: s.startedAt ? Math.max(0, now - s.startedAt) : 0,
+    stageElapsedMs: s.stageStartedAt ? Math.max(0, now - s.stageStartedAt) : 0,
+    stageFirst: { ...s.stageFirst },
+    stageAttempts: { ...s.stageAttempts },
+    stageSkipped: { ...s.stageSkipped },
+    stageHitRep: { ...s.stageHitRep },
+    reviewPos: s.reviewPos,
+    retryStyles: { ...s.retryStyles },
+    reviewTotal: s.reviewTotal,
+    stages: s.stages.map((st) => ({ ...st })),
+    wrongIds: s.wrongIds.slice(),
+    skippedIds: s.skippedIds.slice(),
+    input: input.value,
+    revealed: revealed.value,
+    fb: {
+      input: fb.input,
+      correct: fb.correct,
+      matched: fb.matched,
+      viaShowAnswer: fb.viaShowAnswer,
+    },
+    updatedAt: now,
+  }
+}
+
+function saveDraftNow(): Promise<void> | null {
+  const draft = buildDraftSnapshot()
+  return draft ? saveRoundDraft(draft) : null
+}
+
+function restoreFromDraft(draft: RoundDraft): void {
+  cancelSpeech()
+  clearAutoNext()
+  clearFocusTimer()
+  s.roundId = draft.roundId
+  completedReport.value = null
+  s.plan = draft.plan
+  s.chapterIndex = draft.chapterIndex
+  s.chapterCount = draft.chapterCount
+  s.wordIds = draft.wordIds.slice()
+  s.reps = Object.fromEntries(Object.entries(draft.reps).map(([k, v]) => [k, v.slice()]))
+  s.reviewRounds = draft.reviewRounds
+  s.reviewPass = draft.reviewPass
+  s.stageIndex = draft.stageIndex
+  s.stageItems = draft.stageItems.map((it) => ({ ...it }))
+  s.stageQueue = draft.stageQueue.map((it) => ({ ...it }))
+  s.currentKey = draft.currentKey
+  s.currentId = draft.currentId
+  s.currentRepIdx = draft.currentRepIdx
+  s.currentStyle = draft.currentStyle
+  s.currentIsRetry = draft.currentIsRetry
+  s.phase = draft.phase
+  s.stageFirst = { ...draft.stageFirst }
+  s.stageAttempts = { ...draft.stageAttempts }
+  s.stageSkipped = { ...draft.stageSkipped }
+  s.stageHitRep = { ...draft.stageHitRep }
+  s.reviewPos = draft.reviewPos
+  s.retryStyles = { ...draft.retryStyles }
+  s.reviewTotal = draft.reviewTotal
+  s.stages = draft.stages.map((st) => ({ ...st }))
+  s.wrongIds = draft.wrongIds.slice()
+  s.skippedIds = draft.skippedIds.slice()
+  s.completedAll = false
+  s.emptyReason = ''
+  // 活跃计时接着累计，不把中途离开的时间算进学习用时
+  const now = Date.now()
+  s.startedAt = now - draft.elapsedMs
+  s.stageStartedAt = now - draft.stageElapsedMs
+  s.finishedAt = 0
+  nowTick.value = now
+  input.value = draft.input
+  fb.input = draft.fb.input
+  fb.correct = draft.fb.correct
+  fb.matched = draft.fb.matched
+  fb.viaShowAnswer = draft.fb.viaShowAnswer
+  revealed.value = draft.revealed
+  hintLevel.value = 0
+  qStartedAt.value = now
+
+  savedQuery = {
+    plan: draft.plan,
+    dict: draft.dict,
+    category: draft.category,
+    freq: draft.freq,
+    chapter: draft.chapterIndex,
+    review: draft.reviewRounds,
+  }
+  router.replace({ path: '/round', query: { ...baseRouteQuery(), rid: s.roundId } }).catch(() => {})
+  nextTick(() => {
+    if (mainEl.value) mainEl.value.scrollTop = 0
+    if (s.phase === 'answer') answerInput.value?.focus()
+  })
+  pushToast(
+    `已接着上次进度继续：第 ${s.stageIndex + 1}/${stageCount.value} 环节 · ${currentStageLabel.value}`,
+    'info',
+    2600,
+  )
+}
+
+function restoreResultFromReport(report: StudyReport): void {
+  cancelSpeech()
+  clearAutoNext()
+  clearFocusTimer()
+  s.roundId = report.roundId
+  s.plan = report.plan
+  s.chapterIndex = report.chapterIndex
+  s.chapterCount = report.chapterCount
+  s.wordIds = report.wordIds.slice()
+  s.reps = {}
+  for (const w of report.words) s.reps[w.id] = w.replacements.slice()
+  s.reviewRounds = report.reviewRounds
+  s.stageIndex = Math.max(0, buildStagePlan(report.reviewRounds).length - 1)
+  s.reviewPass = 0
+  s.stageItems = []
+  s.stageQueue = []
+  s.currentKey = null
+  s.currentId = null
+  s.currentRepIdx = ANY_REP
+  s.currentIsRetry = false
+  s.stageFirst = {}
+  s.stageAttempts = {}
+  s.stageSkipped = {}
+  s.stageHitRep = {}
+  s.stages = report.stages.map((st) => ({ ...st }))
+  s.wrongIds = report.wrongWordIds.slice()
+  s.skippedIds = report.skippedWordIds.slice()
+  s.completedAll = true
+  s.phase = 'result'
+  s.finishedAt = report.createdAt
+  s.startedAt = report.createdAt - report.durationMs
+  s.emptyReason = ''
+  completedReport.value = report
+  savedQuery = { plan: report.plan, dict: savedQuery.dict, category: '', freq: '', chapter: report.chapterIndex, review: report.reviewRounds }
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +809,7 @@ function startStage(index: number): void {
   s.stageQueue = items.slice()
   s.reviewTotal = items.length
   loadNextQuestion()
+  void saveDraftNow()
 }
 
 function loadNextQuestion(): void {
@@ -600,6 +858,7 @@ function loadNextQuestion(): void {
     if (s.phase === 'answer') answerInput.value?.focus()
   }, 200)
   autoSpeakIfNeeded()
+  void saveDraftNow()
 }
 
 function clearFocusTimer(): void {
@@ -654,6 +913,7 @@ function finishStage(): void {
   if (nextStageKey.value) {
     s.phase = 'stage-done'
     if (appState.settings.keyboardSound) playFinishSound()
+    void saveDraftNow()
   } else {
     s.completedAll = true
     finishRound()
@@ -666,7 +926,27 @@ function nextStage(): void {
   startStage(s.stageIndex + 1)
 }
 
+function buildScopeLabel(): string {
+  const dictLabel = savedQuery.dict
+    ? (appState.dicts.find((d) => d.id === savedQuery.dict)?.name ?? '指定词典')
+    : '全部词典'
+  const modeText = s.plan === 'smart' ? '智能模式' : `自由模式第 ${s.chapterIndex + 1}/${s.chapterCount} 组`
+  const extra = [savedQuery.category, savedQuery.freq].filter(Boolean).join(' · ')
+  return [dictLabel, modeText, extra].filter(Boolean).join(' · ')
+}
+
 function finishRound(): void {
+  // 硬性底线：没完整走完所有环节（含全部复习遍数）绝不进入结果页、绝不生成报告
+  if (
+    !canGenerateStudyReport({
+      completedAll: s.completedAll,
+      phase: 'result',
+      stagesCount: s.stages.length,
+      reviewRounds: s.reviewRounds,
+    }) || s.stages.length !== stageCount.value
+  ) {
+    return
+  }
   s.phase = 'result'
   s.finishedAt = Date.now()
   s.currentId = null
@@ -680,19 +960,50 @@ function finishRound(): void {
     window.scrollTo({ top: 0 })
   })
   if (appState.settings.keyboardSound) playFinishSound()
+
+  const report = buildStudyReport({
+    id: uid('report'),
+    roundId: s.roundId || uid('round'),
+    plan: s.plan,
+    scopeLabel: buildScopeLabel(),
+    chapterIndex: s.chapterIndex,
+    chapterCount: s.chapterCount,
+    reviewRounds: s.reviewRounds,
+    words: s.wordIds.map((id) => {
+      const e = wordMap.value.get(id)
+      return {
+        id,
+        word: e?.word ?? id,
+        meaning: e?.meaning ?? '',
+        replacements: (s.reps[id] ?? e?.replacements ?? []).slice(),
+      }
+    }),
+    stages: s.stages.map((st) => ({ ...st })),
+    wrongWordIds: roundWrongIds.value.slice(),
+    skippedWordIds: s.skippedIds.slice(),
+    createdAt: s.finishedAt,
+  })
+  completedReport.value = report
+  void finalizeCompletedRound(report)
+}
+
+async function finalizeCompletedRound(report: StudyReport): Promise<void> {
+  // 整轮完成：未完成的草稿使命结束，必须清掉；只有开了自动保存才写入报告列表
+  await clearRoundDraft()
+  if (appState.settings.autoSaveRoundReport) {
+    await saveRoundReport(report)
+  }
+  await router.replace({ path: '/round', query: { ...baseRouteQuery(), done: report.id } }).catch(() => {})
+}
+
+async function saveReportManually(): Promise<void> {
+  if (!completedReport.value) return
+  const ok = await saveRoundReport(completedReport.value)
+  if (ok) pushToast('这份完整学习报告已保存，之后可在「学习报告」页查看。', 'success', 2600)
 }
 
 function hasAnyProgress(): boolean {
   return s.stages.length > 0 || Object.keys(s.stageFirst).length > 0 || Object.keys(s.stageSkipped).length > 0
-}
-
-/** 中途结束时，把当前没走完的板块也按已有记录结算一行 */
-function commitPartialStage(): void {
-  if (s.phase === 'answer' || s.phase === 'feedback') {
-    if (Object.keys(s.stageFirst).length > 0 || Object.keys(s.stageSkipped).length > 0) {
-      s.stages.push(collectStageStat())
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------
@@ -761,6 +1072,7 @@ function resolveAnswer(correct: boolean, userInput: string, viaShowAnswer: boole
   }
 
   if (correct && appState.settings.autoNext) scheduleAutoNext()
+  void saveDraftNow()
 }
 
 function scheduleAutoNext(): void {
@@ -843,6 +1155,7 @@ async function toggleMastered(): Promise<void> {
     s.stageItems = s.stageItems.filter((it) => it.wordId !== id)
     s.stageQueue = s.stageQueue.filter((it) => it.wordId !== id)
     if (s.phase === 'answer') loadNextQuestion()
+    void saveDraftNow()
   } else {
     pushToast('已取消“已掌握”标记', 'info', 1600)
   }
@@ -889,19 +1202,25 @@ function isHitChip(r: string): boolean {
 // ---------------------------------------------------------------------------
 // 结束 / 结果页动作
 // ---------------------------------------------------------------------------
-function endRound(): void {
+/** 中途退出：只保存草稿、不结算当前环节、不生成报告；下次回来接着学 */
+async function exitWithoutFinishing(): Promise<void> {
   if (s.phase === 'result' || s.phase === 'empty') {
     router.push('/')
     return
   }
-  if (!hasAnyProgress()) {
-    cancelSpeech()
-    clearAutoNext()
-    router.push('/')
-    return
+  cancelSpeech()
+  clearAutoNext()
+  clearFocusTimer()
+  const draft = buildDraftSnapshot()
+  if (draft) {
+    await saveRoundDraft(draft)
+    pushToast('进度已保存，本轮还没算完成，下次回来可接着学。', 'success', 2600)
   }
-  commitPartialStage()
-  finishRound()
+  await router.push('/')
+}
+
+function endRound(): void {
+  void exitWithoutFinishing()
 }
 
 function confirmExit(): void {
@@ -909,13 +1228,8 @@ function confirmExit(): void {
     router.push('/')
     return
   }
-  if (!hasAnyProgress()) {
-    router.push('/')
-    return
-  }
-  if (window.confirm('退出本轮学习并查看本轮结果？已作答的记录会保留。')) {
-    commitPartialStage()
-    finishRound()
+  if (window.confirm('本轮还没学完，现在退出不会生成学习报告，也不会算完成一轮。进度会自动保存，下次可以从首页「接着上次继续学」。确定退出吗？')) {
+    void exitWithoutFinishing()
   }
 }
 
@@ -1114,17 +1428,35 @@ function onGlobalKeydown(e: KeyboardEvent): void {
 // ---------------------------------------------------------------------------
 // 生命周期与路由
 // ---------------------------------------------------------------------------
+function onVisibilityChange(): void {
+  if (document.hidden) void saveDraftNow()
+}
+
+function onPageHide(): void {
+  void saveDraftNow()
+}
+
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKeydown)
+  window.addEventListener('pagehide', onPageHide)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   tickTimer = window.setInterval(() => {
     nowTick.value = Date.now()
   }, 500)
-  startFromQuery()
+  // 定时兜底保存：即使直接关浏览器，最多也只丢最近 3 秒内的未提交输入
+  draftTimer = window.setInterval(() => {
+    void saveDraftNow()
+  }, 3000)
+  startFromRoute()
 })
 
 onBeforeUnmount(() => {
+  void saveDraftNow()
   window.removeEventListener('keydown', onGlobalKeydown)
+  window.removeEventListener('pagehide', onPageHide)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   if (tickTimer !== null) window.clearInterval(tickTimer)
+  if (draftTimer !== null) window.clearInterval(draftTimer)
   clearAutoNext()
   clearFocusTimer()
   cancelSpeech()
@@ -1133,7 +1465,16 @@ onBeforeUnmount(() => {
 watch(
   () => route.fullPath,
   () => {
-    if (route.name === 'round') startFromQuery()
+    if (route.name !== 'round') return
+    // beginRound / restoreFromDraft 内部补 rid，或 finishRound 补 done 时触发的路由变化：不重开
+    if (!s.completedAll && s.phase !== 'empty' && s.phase !== 'loading' && String(route.query.rid || '') === s.roundId) {
+      savedQuery = readQuery()
+      return
+    }
+    if (s.completedAll && s.phase === 'result' && completedReport.value && String(route.query.done || '') === completedReport.value.id) {
+      return
+    }
+    startFromRoute()
   },
 )
 </script>
@@ -1151,6 +1492,7 @@ watch(
         <p>{{ s.emptyReason }}</p>
         <div class="row gap-10 wrap" style="justify-content: center; margin-top: 16px">
           <router-link to="/" class="btn btn-primary">返回首页选范围</router-link>
+          <router-link to="/reports" class="btn btn-outline">学习报告</router-link>
           <router-link to="/words" class="btn btn-outline">词库管理</router-link>
           <router-link to="/words?import=1" class="btn btn-outline">导入词库</router-link>
         </div>
@@ -1160,7 +1502,7 @@ watch(
     <template v-else-if="s.phase !== 'loading'">
       <!-- 顶部：返回、标题、四板块导航 -->
       <header class="round-top">
-        <button class="icon-btn" title="退出本轮学习" @click="confirmExit">
+        <button class="icon-btn" title="退出本轮学习（进度自动保存，下次接着学）" @click="confirmExit">
           <AppIcon name="arrow-left" :size="19" />
         </button>
         <div class="round-title">
@@ -1184,7 +1526,7 @@ watch(
             <span class="step-name">{{ p.label }}</span>
           </li>
         </ol>
-        <button class="btn btn-sm btn-outline" @click="endRound">结束本轮</button>
+        <button v-if="s.phase !== 'result'" class="btn btn-sm btn-outline exit-round-btn" title="保存当前进度并回首页，不算完成本轮" @click="endRound">保存并退出</button>
       </header>
 
       <div class="round-grid" :class="{ 'is-result': s.phase === 'result' }">
@@ -1487,7 +1829,7 @@ watch(
             </div>
 
             <div class="sd-foot">
-              <button class="btn btn-ghost btn-sm" @click="endRound">结束本轮，查看本轮结果</button>
+              <button class="btn btn-ghost btn-sm" @click="endRound">保存并退出，下次接着学</button>
             </div>
           </section>
 
@@ -1498,13 +1840,23 @@ watch(
                 <AppIcon :name="s.completedAll ? 'check-circle' : 'flag'" :size="30" />
               </div>
               <div>
-                <h2>{{ s.completedAll ? '本轮学习完成' : '本轮已结束' }}</h2>
+                <h2>本轮学习完成</h2>
                 <p class="muted small">
-                  {{ planLabel }} · {{ stagePlan.map((p) => p.label).join(' → ') }} · 本轮 {{ s.wordIds.length }} 个考点词（{{ repTotal }} 个替换词）· 用时
+                  完整学习报告 · {{ planLabel }} · {{ stagePlan.map((p) => p.label).join(' → ') }} · 本轮 {{ s.wordIds.length }} 个考点词（{{ repTotal }} 个替换词）· 用时
                   {{ formatDuration(roundTotals.durationMs) }}
-                  <template v-if="!s.completedAll"> · 学习环节没有全部走完</template>
                 </p>
               </div>
+            </div>
+
+            <div class="report-save-bar" :class="{ saved: isCurrentReportSaved }">
+              <template v-if="isCurrentReportSaved">
+                <span><AppIcon name="check-circle" :size="16" /> 完整学习报告已保存到本机「学习报告」页</span>
+                <router-link :to="reportPageLink" class="btn btn-sm btn-outline">查看学习报告</router-link>
+              </template>
+              <template v-else>
+                <span><AppIcon name="info" :size="16" /> 已关闭自动保存：这份报告暂只在本页显示，刷新前可手动保存。</span>
+                <button id="save-report-manual" class="btn btn-sm btn-primary" @click="saveReportManually">保存这份学习报告</button>
+              </template>
             </div>
 
             <div class="rr-stats">
@@ -1565,9 +1917,9 @@ watch(
               <div class="fb-label">本轮没写对过的词（{{ roundWrongIds.length }} 个）—— 已进入错词本</div>
               <div class="review-list">
                 <div v-for="id in roundWrongIds" :key="id" class="review-item">
-                  <span class="review-word">{{ wordMap.get(id)?.word }}</span>
+                  <span class="review-word">{{ reportWordText(id) }}</span>
                   <span class="review-arrow"><AppIcon name="swap" :size="14" /></span>
-                  <span class="review-reps">{{ wordMap.get(id)?.replacements.join(' / ') }}</span>
+                  <span class="review-reps">{{ reportRepsText(id) }}</span>
                 </div>
               </div>
             </div>
@@ -1586,6 +1938,7 @@ watch(
               <button class="btn btn-outline btn-lg" @click="nextChapter">
                 下一组 <AppIcon name="arrow-right" :size="17" />
               </button>
+              <router-link to="/reports" class="btn btn-ghost btn-lg">学习报告</router-link>
               <router-link to="/" class="btn btn-ghost btn-lg">返回首页</router-link>
             </div>
             <p class="tiny faint rr-foot">
@@ -1685,6 +2038,31 @@ watch(
 </template>
 
 <style scoped>
+.report-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 16px 0 4px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: var(--text-2);
+}
+.report-save-bar > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.report-save-bar.saved {
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 30%, transparent);
+  color: var(--text);
+}
+
 .round-page {
   width: 100%;
   max-width: 1080px;

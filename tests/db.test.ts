@@ -7,6 +7,7 @@ import { SynTypeDB } from '@/db/database'
 import {
   addAcceptedAnswer,
   appState,
+  clearRoundDraft,
   createBackupText,
   deleteWordById,
   initApp,
@@ -14,10 +15,14 @@ import {
   recordAnswer,
   resetAllData,
   restoreFromBackup,
+  saveRoundDraft,
+  saveRoundReport,
   saveWordEntry,
   setWordMastered,
   toggleFavorite,
+  updateSettings,
 } from '@/stores/app'
+import { buildStudyReport } from '@/utils/roundReport'
 import { pickSmartQueue, dateKey } from '@/utils/study'
 import { judgeAnswer } from '@/utils/text'
 import { SYNONYM_DICT_ID } from '@/data/synonymWords'
@@ -173,5 +178,101 @@ describe('IndexedDB 本地保存', () => {
     expect(picked2[0].id).not.toBe(first.id)
     // 该词已学且未到期，在新词足够时不会出现在这一批里
     expect(picked2.some((w) => w.id === first.id)).toBe(false)
+  })
+
+  it('未完成草稿落盘/清除、完整报告去重保存、备份恢复报告与自动保存开关设置', async () => {
+    await updateSettings({ autoSaveRoundReport: false })
+    expect(appState.settings.autoSaveRoundReport).toBe(false)
+    await updateSettings({ autoSaveRoundReport: true })
+
+    const draft = {
+      version: 1 as const,
+      roundId: 'round-db-1',
+      plan: 'smart' as const,
+      dict: 'dict-demo',
+      category: '',
+      freq: '',
+      chapterIndex: 0,
+      chapterCount: 1,
+      reviewRounds: 1,
+      wordIds: ['w-d1'],
+      reps: { 'w-d1': ['ease', 'alleviate'] },
+      stageIndex: 0,
+      reviewPass: 0,
+      stageItems: [
+        { key: 'w-d1#0', wordId: 'w-d1', repIdx: 0 },
+        { key: 'w-d1#1', wordId: 'w-d1', repIdx: 1 },
+      ],
+      stageQueue: [{ key: 'w-d1#1', wordId: 'w-d1', repIdx: 1 }],
+      currentKey: 'w-d1#0',
+      currentId: 'w-d1',
+      currentRepIdx: 0,
+      currentStyle: 'follow' as const,
+      currentIsRetry: false,
+      phase: 'feedback' as const,
+      elapsedMs: 5000,
+      stageElapsedMs: 5000,
+      stageFirst: { 'w-d1#0': true },
+      stageAttempts: { 'w-d1#0': 1 },
+      stageSkipped: {},
+      stageHitRep: {},
+      reviewPos: 0,
+      retryStyles: {},
+      reviewTotal: 2,
+      stages: [],
+      wrongIds: [],
+      skippedIds: [],
+      input: 'ease',
+      revealed: true,
+      fb: { input: 'ease', correct: true, matched: 'ease', viaShowAnswer: false },
+      updatedAt: Date.now(),
+    }
+    await saveRoundDraft(draft)
+    expect(appState.roundDraft?.roundId).toBe('round-db-1')
+    const dbx = new SynTypeDB('syntype-db')
+    expect((await dbx.getKV<typeof draft>('roundDraft'))?.roundId).toBe('round-db-1')
+    await clearRoundDraft()
+    expect(appState.roundDraft).toBeNull()
+    expect(await dbx.getKV('roundDraft')).toBeUndefined()
+
+    const stages = ['跟写', '默写', '听写', '复习'].map((label, i) => ({
+      stage: (i === 3 ? 'review' : 'follow') as 'review' | 'follow',
+      label,
+      pass: 1,
+      total: 2,
+      firstCorrect: 2,
+      firstWrong: 0,
+      skipped: 0,
+      attempts: 2,
+      durationMs: 1000,
+    }))
+    const fullReport = buildStudyReport({
+      id: 'rep-db-1',
+      roundId: 'round-db-1',
+      plan: 'smart',
+      scopeLabel: '测试词典',
+      chapterIndex: 0,
+      chapterCount: 1,
+      reviewRounds: 1,
+      words: [{ id: 'w-d1', word: 'relieve', meaning: '缓解', replacements: ['ease'] }],
+      stages,
+      wrongWordIds: [],
+      skippedWordIds: [],
+    })
+    // 不完整报告拒绝入库
+    expect(await saveRoundReport({ ...fullReport, stages: stages.slice(0, 2) })).toBe(false)
+    expect(appState.roundReports).toHaveLength(0)
+    expect(await saveRoundReport(fullReport)).toBe(true)
+    expect(await saveRoundReport({ ...fullReport, id: 'rep-db-2' })).toBe(true) // 同一 roundId 覆盖去重
+    expect(appState.roundReports).toHaveLength(1)
+    expect((await dbx.getKV<unknown[]>('roundReports'))?.length).toBe(1)
+
+    const backup = createBackupText()
+    await resetAllData()
+    expect(appState.roundReports).toHaveLength(0)
+    await restoreFromBackup(backup)
+    expect(appState.roundReports).toHaveLength(1)
+    expect(appState.settings.autoSaveRoundReport).toBe(true)
+    await dbx.close()
   })
 })

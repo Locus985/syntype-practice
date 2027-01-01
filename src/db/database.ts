@@ -3,6 +3,7 @@
  * 存储内容：词典元信息（dicts）、词条（words）、学习进度（progress）、设置与统计（kv）。
  */
 import type { DailyStat, DictMeta, Settings, WordEntry, WordProgress } from '@/types'
+import type { StudyReport } from '@/utils/roundReport'
 
 const DB_NAME = 'syntype-db'
 const DB_VERSION = 1
@@ -195,6 +196,12 @@ export class SynTypeDB {
     await transactionDone(tx)
   }
 
+  async deleteKV(key: string): Promise<void> {
+    const tx = await this.tx(['kv'], 'readwrite')
+    tx.objectStore('kv').delete(key)
+    await transactionDone(tx)
+  }
+
   /** 清空全部数据（设置页“清除所有数据”用） */
   async clearAll(): Promise<void> {
     const tx = await this.tx(['words', 'dicts', 'progress', 'kv'], 'readwrite')
@@ -214,4 +221,6 @@ export interface BackupPayload {
   progress: WordProgress[]
   settings: Settings
   dailyStats: Record<string, DailyStat>
+  /** 已保存的完整学习报告（旧备份可缺省） */
+  roundReports?: StudyReport[]
 }

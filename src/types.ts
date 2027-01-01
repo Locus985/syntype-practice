@@ -108,6 +108,8 @@ export interface Settings {
   roundGroupSize: number
   /** 一轮学习复习倍数：正篇学完后整批词再重复复习几遍（0~10，默认 1） */
   roundReviewRounds: number
+  /** 完整走完一轮后是否自动保存完整学习报告（默认 true；中途退出永远不生成报告） */
+  autoSaveRoundReport: boolean
   /** 随机顺序 */
   shuffle: boolean
   /** 答对后自动进入下一题 */
@@ -129,6 +131,7 @@ export const DEFAULT_SETTINGS: Settings = {
   chapterSize: 20,
   roundGroupSize: 5,
   roundReviewRounds: 1,
+  autoSaveRoundReport: true,
   shuffle: false,
   autoNext: false,
   showAnswerOnWrong: true,
